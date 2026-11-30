@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Abfahrten</title>
+<style>
+  :root {
+    --bg: #0d0f12;
+    --panel: #16191e;
+    --line: #23272e;
+    --text: #f2f2f2;
+    --muted: #8a919c;
+    --amber: #ffb020;
+    --red: #ff5a4f;
+    --green: #3ddc84;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--text);
+    font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    overflow: hidden; }
+  body { display: flex; flex-direction: column; padding: 10px 12px 8px; }
+
+  header { display: flex; align-items: baseline; justify-content: space-between;
+    padding: 0 4px 8px; }
+  #clock { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: 0.5px; }
+  #status { font-size: 13px; color: var(--muted); }
+  #status.stale { color: var(--amber); }
+  #status.error { color: var(--red); }
+
+  main { flex: 1; display: grid; grid-template-columns: 1fr 1fr 1.25fr; gap: 10px; min-height: 0; }
+  .panel { background: var(--panel); border-radius: 12px; padding: 10px 10px 4px;
+    display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .panel h2 { font-size: 15px; font-weight: 600; color: var(--muted);
+    text-transform: uppercase; letter-spacing: 0.6px; padding: 0 2px 8px;
+    border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .panel .err { font-size: 13px; color: var(--amber); padding: 6px 2px 0; }
+  ul { list-style: none; flex: 1; overflow: hidden; }
+  li { display: flex; align-items: center; gap: 8px; padding: 7px 2px;
+    border-bottom: 1px solid var(--line); }
+  li:last-child { border-bottom: none; }
+
+  .badge { flex: 0 0 auto; min-width: 46px; padding: 3px 6px; border-radius: 5px;
+    font-size: 17px; font-weight: 800; text-align: center; color: #fff; }
+  .badge.tram { background: #be1414; }
+  .badge.subway { background: #115d91; border-radius: 3px; }
+  .badge.suburban { background: #008d4f; border-radius: 12px; }
+
+  .dir { flex: 1; min-width: 0; font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dir small { display: block; font-size: 12px; color: var(--muted); }
+  .when { flex: 0 0 auto; text-align: right; font-variant-numeric: tabular-nums; }
+  .mins { font-size: 26px; font-weight: 700; line-height: 1; }
+  .mins span { font-size: 14px; font-weight: 500; color: var(--muted); margin-left: 2px; }
+  .delay { display: block; font-size: 12px; color: var(--amber); }
+  .delay.ontime { color: var(--green); }
+  li.now .mins { color: var(--green); }
+  li.cancelled .dir, li.cancelled .mins { text-decoration: line-through; color: var(--muted); }
+  li.cancelled .delay { color: var(--red); text-decoration: none; }
+  .empty { color: var(--muted); font-size: 15px; padding: 10px 2px; }
+</style>
+</head>
+<body>
+<header>
+  <div id="clock">--:--</div>
+  <div id="status">Lade…</div>
+</header>
+<main id="board"></main>
+
+<script>
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+var CONFIG = {
+  // Tried in order; the second one is a fallback if the first is down.
+  apiBases: ["https://v6.bvg.transport.rest", "https://v6.vbb.transport.rest"],
+  refreshSeconds: 15,      // how often each stop is fetched (3 stops × 4/min = 12 req/min; API limit is 100)
+  lookaheadMinutes: 60,    // how far ahead to ask the API
+  staleAfterSeconds: 120,  // show a warning if no fresh data for this long
+  stops: [
+    { id: "900110013", title: "Prenzlauer Allee/Ostseestr.",
+      products: { tram: true },  maxRows: 8,
+      // hide trams that also stop at Stahlheimer Str./Wisbyer Str. (either direction)
+      excludeVia: ["900110015"] },
+    { id: "900110015", title: "Stahlheimer Str./Wisbyer Str.",
+      products: { tram: true },  maxRows: 8 },
+    { id: "900110001", title: "S+U Schönhauser Allee",
+      products: { suburban: true, subway: true }, maxRows: 8 }
+  ]
+};
+// Optional: filter to specific lines per stop, e.g. lines: ["M13", "12"]
+// Optional: hide departures you can't catch, e.g. walkMinutes: 4
+// Optional: hide trips that also stop at another stop (before or after), e.g. excludeVia: ["900110015"]
+
+var ALL_PRODUCTS = ["suburban", "subway", "tram", "bus", "ferry", "express", "regional"];
+var MOCK = /[?&]mock=1/.test(location.search);
+
+// ---------------------------------------------------------------------------
+// State + rendering
+// ---------------------------------------------------------------------------
+var state = CONFIG.stops.map(function (s) {
+  // excluded: tripIds to hide (null = never fetched successfully yet)
+  return { stop: s, departures: [], lastOk: 0, error: null, excluded: null };
+});
+
+function el(tag, cls, text) {
+  var e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function buildPanels() {
+  var board = document.getElementById("board");
+  state.forEach(function (st, i) {
+    var p = el("section", "panel");
+    p.appendChild(el("h2", null, st.stop.title));
+    var ul = el("ul"); ul.id = "list-" + i;
+    p.appendChild(ul);
+    var err = el("div", "err"); err.id = "err-" + i;
+    p.appendChild(err);
+    board.appendChild(p);
+  });
+}
+
+function cleanDirection(d) {
+  return (d || "").replace(/\s*\(Berlin\)\s*$/, "");
+}
+
+function renderPanel(i) {
+  var st = state[i];
+  var ul = document.getElementById("list-" + i);
+  var now = Date.now();
+  var walkMs = (st.stop.walkMinutes || 0) * 60000;
+
+  var rows = st.departures
+    .map(function (d) {
+      var t = d.when || d.plannedWhen;
+      return { d: d, t: t ? new Date(t).getTime() : null };
+    })
+    .filter(function (r) { return r.t !== null && r.t - now > walkMs - 30000; })
+    .sort(function (a, b) { return a.t - b.t; })
+    .slice(0, st.stop.maxRows || 8);
+
+  ul.innerHTML = "";
+  if (!rows.length) {
+    ul.appendChild(el("li", "empty", st.lastOk ? "Keine Abfahrten" : "Lade…"));
+  }
+  rows.forEach(function (r) {
+    var d = r.d;
+    var li = el("li");
+    var mins = Math.floor((r.t - now) / 60000);
+    if (d.cancelled) li.className = "cancelled";
+    else if (mins <= 0) li.className = "now";
+
+    var product = (d.line && d.line.product) || "tram";
+    li.appendChild(el("div", "badge " + product, (d.line && d.line.name) || "?"));
+
+    var dir = el("div", "dir", cleanDirection(d.direction));
+    if (d.platform && product !== "tram") dir.appendChild(el("small", null, "Gleis " + d.platform));
+    li.appendChild(dir);
+
+    var when = el("div", "when");
+    var m = el("div", "mins");
+    if (mins <= 0 && !d.cancelled) {
+      m.textContent = "jetzt";
+    } else {
+      m.textContent = String(Math.max(mins, 0));
+      m.appendChild(el("span", null, "min"));
+    }
+    when.appendChild(m);
+    if (d.cancelled) {
+      when.appendChild(el("span", "delay", "fällt aus"));
+    } else if (typeof d.delay === "number") {
+      var dm = Math.round(d.delay / 60);
+      if (dm > 0) when.appendChild(el("span", "delay", "+" + dm));
+      else if (dm === 0) when.appendChild(el("span", "delay ontime", "pünktlich"));
+    }
+    li.appendChild(when);
+    ul.appendChild(li);
+  });
+
+  document.getElementById("err-" + i).textContent =
+    st.error ? "Aktualisierung fehlgeschlagen – zeige letzte Daten" : "";
+}
+
+function renderAll() {
+  for (var i = 0; i < state.length; i++) renderPanel(i);
+  renderStatus();
+}
+
+function pad(n) { return (n < 10 ? "0" : "") + n; }
+
+function renderClock() {
+  var d = new Date();
+  document.getElementById("clock").textContent = pad(d.getHours()) + ":" + pad(d.getMinutes());
+}
+
+function renderStatus() {
+  var s = document.getElementById("status");
+  var oks = state.map(function (x) { return x.lastOk; });
+  var oldest = Math.min.apply(null, oks);
+  var newest = Math.max.apply(null, oks);
+  if (!newest) { s.textContent = MOCK ? "Testdaten" : "Lade…"; s.className = ""; return; }
+  var age = Math.round((Date.now() - oldest) / 1000);
+  var t = new Date(newest);
+  s.textContent = (MOCK ? "Testdaten · " : "") + "Stand " + pad(t.getHours()) + ":" + pad(t.getMinutes()) + ":" + pad(t.getSeconds());
+  if (!oldest) { s.className = "error"; s.textContent += " · eine Haltestelle ohne Daten"; }
+  else if (age > CONFIG.staleAfterSeconds) { s.className = "stale"; s.textContent += " · Daten veraltet"; }
+  else s.className = "";
+}
+
+// ---------------------------------------------------------------------------
+// Data fetching
+// ---------------------------------------------------------------------------
+function buildQuery(stop, opts) {
+  opts = opts || {};
+  var q = ["duration=" + (opts.duration || CONFIG.lookaheadMinutes), "results=" + (opts.results || 30),
+           "remarks=false", "language=de"];
+  if (opts.when) q.push("when=" + encodeURIComponent(opts.when));
+  ALL_PRODUCTS.forEach(function (p) {
+    q.push(p + "=" + (stop.products[p] ? "true" : "false"));
+  });
+  return q.join("&");
+}
+
+function fetchWithTimeout(url, ms) {
+  return new Promise(function (resolve, reject) {
+    var timer = setTimeout(function () { reject(new Error("timeout")); }, ms);
+    fetch(url).then(function (r) {
+      clearTimeout(timer);
+      if (!r.ok) reject(new Error("HTTP " + r.status)); else resolve(r.json());
+    }, function (e) { clearTimeout(timer); reject(e); });
+  });
+}
+
+function asList(json) {
+  return Array.isArray(json) ? json : (json.departures || []);
+}
+
+// Trip IDs of everything that also calls at one of the excludeVia stops.
+// Trip IDs are the same at every stop of a trip, so we list the other stop's departures and
+// hide matching trips here. We look back 15 min, because a tram arriving here may have
+// already left the other stop a minute or two ago.
+var EXCLUDE_LOOKBACK_MIN = 15;
+async function fetchExcludedTrips(base, stop) {
+  var ids = {};
+  var from = new Date(Date.now() - EXCLUDE_LOOKBACK_MIN * 60000).toISOString();
+  for (var v = 0; v < stop.excludeVia.length; v++) {
+    var url = base + "/stops/" + stop.excludeVia[v] + "/departures?" + buildQuery(stop, {
+      when: from, duration: CONFIG.lookaheadMinutes + EXCLUDE_LOOKBACK_MIN + 15, results: 100 });
+    asList(await fetchWithTimeout(url, 10000)).forEach(function (d) {
+      if (d.tripId) ids[d.tripId] = true;
+    });
+  }
+  return ids;
+}
+
+async function fetchStop(i) {
+  var st = state[i];
+  var lastErr = null;
+  for (var b = 0; b < CONFIG.apiBases.length; b++) {
+    try {
+      var url = CONFIG.apiBases[b] + "/stops/" + st.stop.id + "/departures?" + buildQuery(st.stop);
+      var deps = asList(await fetchWithTimeout(url, 10000));
+      if (st.stop.lines && st.stop.lines.length) {
+        deps = deps.filter(function (d) { return d.line && st.stop.lines.indexOf(d.line.name) !== -1; });
+      }
+      if (st.stop.excludeVia && st.stop.excludeVia.length) {
+        // If this lookup fails, keep the last known set rather than flashing excluded trams back in.
+        try { st.excluded = await fetchExcludedTrips(CONFIG.apiBases[b], st.stop); } catch (e) {}
+        if (st.excluded) {
+          var ex = st.excluded;
+          deps = deps.filter(function (d) { return !d.tripId || !ex[d.tripId]; });
+        }
+      }
+      st.departures = deps;
+      st.lastOk = Date.now();
+      st.error = null;
+      renderPanel(i); renderStatus();
+      return;
+    } catch (e) { lastErr = e; }
+  }
+  st.error = lastErr;
+  renderPanel(i); renderStatus();
+}
+
+function mockData(i) {
+  var now = Date.now();
+  var sets = [
+    [["M2", "tram", "S+U Hackescher Markt"], ["M2", "tram", "Am Steinberg"], ["M2", "tram", "Heinersdorf"]],
+    [["M13", "tram", "S Warschauer Str."], ["12", "tram", "Mitte, Am Kupfergraben"], ["M13", "tram", "S Wedding"]],
+    [["S41", "suburban", "Ring ⟳"], ["S42", "suburban", "Ring ⟲"], ["S8", "suburban", "S Grünau"],
+     ["U2", "subway", "S+U Pankow"], ["U2", "subway", "U Ruhleben"], ["S85", "suburban", "S Pankow"]]
+  ][i];
+  var out = [];
+  for (var k = 0; k < 10; k++) {
+    var s = sets[k % sets.length];
+    var t = now + (k * 3 + i) * 60000 + 20000;
+    out.push({ line: { name: s[0], product: s[1] }, direction: s[2] + " (Berlin)",
+      when: new Date(t).toISOString(), delay: k % 4 === 1 ? 120 : 0,
+      cancelled: k === 7, platform: s[1] === "tram" ? null : String(1 + (k % 2)) });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Start
+// ---------------------------------------------------------------------------
+buildPanels();
+renderClock();
+renderAll();
+
+if (MOCK) {
+  state.forEach(function (st, i) { st.departures = mockData(i); st.lastOk = Date.now(); });
+  renderAll();
+} else {
+  state.forEach(function (st, i) {
+    // stagger the requests a little so they don't all hit at once
+    setTimeout(function () {
+      fetchStop(i);
+      setInterval(function () { fetchStop(i); }, CONFIG.refreshSeconds * 1000);
+    }, i * 1500);
+  });
+}
+
+setInterval(function () { renderClock(); renderAll(); }, 10000); // keep countdowns ticking
+
+// Reload the whole page every 6 hours to recover from any long-running browser weirdness.
+setTimeout(function () { location.reload(); }, 6 * 3600 * 1000);
+</script>
+</body>
+</html>
